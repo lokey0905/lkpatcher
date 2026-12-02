@@ -28,8 +28,12 @@ jobs:
 
       - name: Lint with Ruff
         run: |
-          ruff check lkpatcher
+          ruff check lkpatcher tests
 
       - name: Type check with MyPy
         run: |
           mypy lkpatcher
+
+      - name: Run unit tests
+        run: |
+          python -m unittest discover -s tests

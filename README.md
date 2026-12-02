@@ -51,6 +51,30 @@ python3 -m lkpatcher [-h] [options] bootloader_image
                             MODE is 'override' (default) or 'wrap'
 ```
 
+#### Xiaomi OEM Unlock Key:
+
+```
+--xiaomi-unlock-key FILE    Replace the embedded Xiaomi OEM unlock RSA modulus
+                            using a public PEM, 256-byte raw modulus, or
+                            512-character hexadecimal modulus file
+```
+
+PEM input must be an RSA-2048 public key with exponent 65537. It is decoded to
+the 256-byte big-endian modulus stored by LK; PEM bytes are not written into the
+image. Raw and hex inputs contain only the modulus, so exponent 65537 is assumed
+from LK's separate exponent field. Private-key PEM files are rejected. The
+operation requires `--cert-bypass`, patches only the `lk` partition, and fails
+unless the known stock Xiaomi modulus occurs exactly once. The replacement key
+is supplied at runtime and is never read from a committed `.env` file.
+
+Do not combine this operation with `--json-patches`, `--category`, `--exclude`,
+or `--patch-policies` in the same invocation. These generic patch paths are a
+separate operation.
+
+Run the key replacement and cert bypass together on an unmodified stock LK.
+Reprocessing an already bypassed cert2 can be skipped because its original
+certificate structure is no longer available for parsing.
+
 #### Partition Management:
 ```
 --add-partition NAME FILE   Add new partition with NAME from FILE
@@ -112,6 +136,9 @@ python3 -m lkpatcher lk.img --add-partition custom data.bin --partition-address 
 
 # Replace an existing partition
 python3 -m lkpatcher lk.img --replace-partition lk u-boot.bin --cert-bypass wrap
+
+# Replace the Xiaomi OEM unlock public key and rebuild cert2 in one operation
+python3 -m lkpatcher lk.img --xiaomi-unlock-key public.pem --cert-bypass override -o lk-xiaomi-key.img
 
 # Remove an existing partition
 python3 -m lkpatcher lk.img --remove-partition unwanted

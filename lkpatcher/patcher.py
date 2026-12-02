@@ -30,6 +30,50 @@ if TYPE_CHECKING:
     from lkpatcher.cert_bypass import CertBypassMode
 
 
+def _merge_cert_bypass_contents(
+    rebuilt: bytes | bytearray,
+    original_region_end: int,
+    trailing: bytes,
+    logger: logging.Logger,
+) -> bytearray:
+    """Merge rebuilt LK contents with data trailing the parsed image region.
+
+    A forged ``cert2`` is larger than the original certificate.  When an
+    input is a fixed-size partition dump, that growth can safely consume
+    trailing padding, but it must never consume unknown trailing data.
+    """
+    rebuilt_bytes = bytes(rebuilt)
+    growth = len(rebuilt_bytes) - original_region_end
+
+    if growth <= 0:
+        return bytearray(rebuilt_bytes) + bytearray(trailing)
+
+    is_uniform_padding = (
+        bool(trailing)
+        and trailing[0] in (0x00, 0xFF)
+        and trailing.count(trailing[0]) == len(trailing)
+    )
+    if is_uniform_padding and len(trailing) >= growth:
+        logger.debug(
+            'Consumed %d bytes of trailing 0x%02x padding after cert bypass',
+            growth,
+            trailing[0],
+        )
+        return bytearray(rebuilt_bytes) + bytearray(trailing[growth:])
+
+    original_size = original_region_end + len(trailing)
+    output_size = len(rebuilt_bytes) + len(trailing)
+    logger.warning(
+        'Cert bypass increased the parsed image by %d bytes, but trailing '
+        'data is not sufficient uniform 0x00/0xff padding; preserving it '
+        'and growing the output from %d to %d bytes',
+        growth,
+        original_size,
+        output_size,
+    )
+    return bytearray(rebuilt_bytes) + bytearray(trailing)
+
+
 class PatchManager:
     """
     Manages patches for LK bootloader images.
@@ -331,8 +375,11 @@ class LkPatcher:
 
         signed = apply_cert_bypass(signed_image, mode=mode)
         if signed:
-            self.image.contents = bytearray(signed_image.contents) + bytearray(
-                trailing
+            self.image.contents = _merge_cert_bypass_contents(
+                signed_image.contents,
+                region_end,
+                trailing,
+                self.logger,
             )
 
             self.image.partitions = signed_image.partitions

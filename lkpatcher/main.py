@@ -11,6 +11,7 @@ import shutil
 import sys
 from argparse import ArgumentParser, RawDescriptionHelpFormatter
 from datetime import datetime
+from hashlib import sha256
 from pathlib import Path
 
 from liblk.structures.partition import LkPartition
@@ -29,6 +30,12 @@ from lkpatcher.exceptions import (
 )
 from lkpatcher.patcher import LkPatcher
 from lkpatcher.policy import analyze_lk_security_policies
+from lkpatcher.xiaomi import (
+    STOCK_XIAOMI_UNLOCK_MODULUS,
+    XiaomiKeyError,
+    load_rsa_modulus,
+    replace_unique_modulus,
+)
 
 
 def setup_logging(log_level: LogLevel, log_file: Path | None = None) -> None:
@@ -321,6 +328,35 @@ def add_certificate_to_partition(
     )
 
 
+def replace_xiaomi_unlock_key(
+    patcher: LkPatcher, public_key_path: Path
+) -> tuple[int, str]:
+    """Replace the embedded Xiaomi OEM unlock modulus in the LK partition.
+
+    Args:
+        patcher: Loaded LK patcher instance
+        public_key_path: RSA-2048 public key or raw modulus input
+
+    Returns:
+        Replacement offset in the LK payload and SHA-256 key fingerprint
+
+    Raises:
+        XiaomiKeyError: If the key or stock modulus match is invalid
+    """
+    partition = patcher.image.partitions.get('lk')
+    if partition is None:
+        raise XiaomiKeyError("LK image does not contain an 'lk' partition")
+
+    replacement = load_rsa_modulus(public_key_path)
+    patched_data, offset = replace_unique_modulus(
+        bytes(partition.data),
+        STOCK_XIAOMI_UNLOCK_MODULUS,
+        replacement,
+    )
+    patcher.replace_partition('lk', patched_data)
+    return offset, sha256(replacement).hexdigest()
+
+
 def main() -> int:
     """
     Main entry point for the LK patcher application.
@@ -342,6 +378,8 @@ def main() -> int:
         '  %(prog)s --export-config config.json  # Export default config\n'
         '  %(prog)s lk.img --add-partition custom data.bin  # Add partition\n'
         '  %(prog)s lk.img --replace-partition lk u-boot.bin # Replace partition\n'
+        '  %(prog)s lk.img --xiaomi-unlock-key public.pem '
+        '--cert-bypass -o lk-xiaomi-key.img # Replace Xiaomi OEM unlock key\n'
         '  %(prog)s lk.img --remove-partition unwanted      # Remove partition',
     )
 
@@ -414,6 +452,16 @@ def main() -> int:
         '--dry-run',
         action='store_true',
         help='Perform a dry run without writing changes',
+    )
+
+    xiaomi_group = parser.add_argument_group('Xiaomi OEM Unlock Key')
+    xiaomi_group.add_argument(
+        '--xiaomi-unlock-key',
+        type=Path,
+        metavar='FILE',
+        help='Replace the embedded Xiaomi OEM unlock RSA modulus using an '
+        'RSA-2048 public PEM, 256-byte raw modulus, or 512-character hex file '
+        '(requires --cert-bypass)',
     )
 
     partition_group = parser.add_argument_group('Partition Management')
@@ -504,6 +552,21 @@ def main() -> int:
 
     args = parser.parse_args()
 
+    if args.xiaomi_unlock_key and args.cert_bypass is None:
+        parser.error('--xiaomi-unlock-key requires --cert-bypass')
+    if args.xiaomi_unlock_key and any(
+        [
+            args.json_patches,
+            args.categories,
+            args.exclude_categories,
+            args.patch_policies,
+        ]
+    ):
+        parser.error(
+            '--xiaomi-unlock-key cannot be combined with generic patch '
+            'selection options in the same invocation'
+        )
+
     if args.export_config:
         if not args.bootloader_image:
             dummy_patcher = LkPatcher(Path('dummy'), load_image=False)
@@ -532,6 +595,7 @@ def main() -> int:
                 args.remove_partition,
                 args.add_certificate,
                 args.cert_bypass,
+                args.xiaomi_unlock_key,
                 args.output,
             ]
         ):
@@ -628,6 +692,19 @@ def main() -> int:
             partition_name, cert_file = args.add_certificate
             add_certificate_to_partition(
                 patcher, partition_name, Path(cert_file), args.cert_type
+            )
+            partition_modified = True
+
+        if args.xiaomi_unlock_key:
+            offset, fingerprint = replace_xiaomi_unlock_key(
+                patcher, args.xiaomi_unlock_key
+            )
+            logger.info(
+                '%s Xiaomi OEM unlock RSA modulus in lk at 0x%x '
+                '(SHA-256: %s)',
+                'Would replace' if config.dry_run else 'Replaced',
+                offset,
+                fingerprint,
             )
             partition_modified = True
 
