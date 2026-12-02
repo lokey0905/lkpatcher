@@ -9,6 +9,7 @@ import json
 import logging
 import shutil
 import sys
+import tempfile
 from argparse import ArgumentParser, RawDescriptionHelpFormatter
 from datetime import datetime
 from hashlib import sha256
@@ -27,6 +28,14 @@ from lkpatcher.exceptions import (
     ConfigurationError,
     InvalidIOFile,
     LkPatcherError,
+)
+from lkpatcher.oppo import (
+    OppoFastbootError,
+    OppoFastbootLocation,
+    locate_oppo_fastboot_gate,
+    patch_oppo_fastboot_gate,
+    preserve_oppo_trailing_data,
+    verify_oppo_fastboot_output,
 )
 from lkpatcher.patcher import LkPatcher
 from lkpatcher.policy import analyze_lk_security_policies
@@ -357,6 +366,42 @@ def replace_xiaomi_unlock_key(
     return offset, sha256(replacement).hexdigest()
 
 
+def locate_oppo_fastboot(
+    patcher: LkPatcher,
+) -> tuple[OppoFastbootLocation, bytes]:
+    """Locate the OPPO fastboot gate in the image's LK payload."""
+    partition = patcher.image.partitions.get('lk')
+    if partition is None:
+        raise OppoFastbootError("LK image does not contain an 'lk' partition")
+    if partition.lk_address is None:
+        raise OppoFastbootError('LK load address could not be determined')
+    payload = bytes(partition.data)
+    location = locate_oppo_fastboot_gate(payload, int(partition.lk_address))
+    return location, payload
+
+
+def log_oppo_fastboot_location(
+    logger: logging.Logger, location: OppoFastbootLocation
+) -> None:
+    """Log the complete OPPO fastboot patch decision."""
+    logger.info(
+        'OPPO fastboot gate: arch=%s method=%s function=0x%x '
+        'patch=0x%x (LK+0x%x)',
+        location.architecture,
+        location.method,
+        location.function_va,
+        location.patch_va,
+        location.patch_offset,
+    )
+    logger.info(
+        'OPPO fastboot bytes: %s -> %s',
+        location.original.hex(' '),
+        location.replacement.hex(' '),
+    )
+    if location.anchors:
+        logger.info('OPPO anchors: %s', ', '.join(location.anchors))
+
+
 def main() -> int:
     """
     Main entry point for the LK patcher application.
@@ -380,6 +425,8 @@ def main() -> int:
         '  %(prog)s lk.img --replace-partition lk u-boot.bin # Replace partition\n'
         '  %(prog)s lk.img --xiaomi-unlock-key public.pem '
         '--cert-bypass -o lk-xiaomi-key.img # Replace Xiaomi OEM unlock key\n'
+        '  %(prog)s lk.img --oppo-enable-fastboot --cert-bypass '
+        '-o lk-oppo-fastboot.img # Enable OPPO fastboot\n'
         '  %(prog)s lk.img --remove-partition unwanted      # Remove partition',
     )
 
@@ -452,6 +499,17 @@ def main() -> int:
         '--dry-run',
         action='store_true',
         help='Perform a dry run without writing changes',
+    )
+    group.add_argument(
+        '--oppo-analyze-fastboot',
+        action='store_true',
+        help='Read-only semantic analysis of the OPPO LK fastboot gate',
+    )
+    group.add_argument(
+        '--oppo-enable-fastboot',
+        action='store_true',
+        help='Patch the exact OPPO fastboot verifier call site '
+        '(requires --cert-bypass)',
     )
 
     xiaomi_group = parser.add_argument_group('Xiaomi OEM Unlock Key')
@@ -552,6 +610,42 @@ def main() -> int:
 
     args = parser.parse_args()
 
+    if args.oppo_analyze_fastboot and args.oppo_enable_fastboot:
+        parser.error(
+            '--oppo-analyze-fastboot and --oppo-enable-fastboot are '
+            'mutually exclusive'
+        )
+    if args.oppo_enable_fastboot and args.cert_bypass is None:
+        parser.error('--oppo-enable-fastboot requires --cert-bypass')
+    if args.oppo_analyze_fastboot and args.cert_bypass is not None:
+        parser.error('--oppo-analyze-fastboot cannot re-sign an image')
+
+    oppo_mode = args.oppo_analyze_fastboot or args.oppo_enable_fastboot
+    if oppo_mode and any(
+        [
+            args.export_config,
+            args.list_partitions,
+            args.dump_partition,
+            args.partition_info,
+            args.analyze_policies,
+            args.json_patches,
+            args.categories,
+            args.exclude_categories,
+            args.patch_policies,
+            args.xiaomi_unlock_key,
+            args.add_partition,
+            args.replace_partition,
+            args.remove_partition,
+            args.add_certificate,
+        ]
+    ):
+        parser.error(
+            'OPPO fastboot operations cannot be combined with generic, '
+            'Xiaomi, or partition mutation options'
+        )
+    if args.oppo_analyze_fastboot and args.output:
+        parser.error('--oppo-analyze-fastboot does not create an output')
+
     if args.xiaomi_unlock_key and args.cert_bypass is None:
         parser.error('--xiaomi-unlock-key requires --cert-bypass')
     if args.xiaomi_unlock_key and any(
@@ -596,6 +690,8 @@ def main() -> int:
                 args.add_certificate,
                 args.cert_bypass,
                 args.xiaomi_unlock_key,
+                args.oppo_analyze_fastboot,
+                args.oppo_enable_fastboot,
                 args.output,
             ]
         ):
@@ -637,6 +733,9 @@ def main() -> int:
         )
 
         partition_modified = False
+        oppo_location: OppoFastbootLocation | None = None
+        oppo_original_payload: bytes | None = None
+        oppo_original_container: bytes | None = None
 
         if args.list_partitions:
             list_partitions(patcher)
@@ -659,6 +758,25 @@ def main() -> int:
         if args.dump_partition:
             result = patcher.dump_partition(args.dump_partition)
             return 0 if result else 1
+
+        if args.oppo_analyze_fastboot:
+            oppo_location, _payload = locate_oppo_fastboot(patcher)
+            log_oppo_fastboot_location(logger, oppo_location)
+            return 0
+
+        if args.oppo_enable_fastboot:
+            oppo_original_container = bytes(patcher.image.contents)
+            oppo_location, oppo_original_payload = locate_oppo_fastboot(patcher)
+            log_oppo_fastboot_location(logger, oppo_location)
+            if not config.dry_run:
+                patched_payload = patch_oppo_fastboot_gate(
+                    oppo_original_payload, oppo_location
+                )
+                patcher.replace_partition('lk', patched_payload)
+                preserve_oppo_trailing_data(
+                    patcher.image, oppo_original_container
+                )
+                partition_modified = True
 
         if args.add_partition:
             partition_name, data_file = args.add_partition
@@ -700,8 +818,7 @@ def main() -> int:
                 patcher, args.xiaomi_unlock_key
             )
             logger.info(
-                '%s Xiaomi OEM unlock RSA modulus in lk at 0x%x '
-                '(SHA-256: %s)',
+                '%s Xiaomi OEM unlock RSA modulus in lk at 0x%x (SHA-256: %s)',
                 'Would replace' if config.dry_run else 'Replaced',
                 offset,
                 fingerprint,
@@ -710,6 +827,10 @@ def main() -> int:
 
         if args.output:
             output_path = args.output
+        elif args.oppo_enable_fastboot:
+            output_path = args.bootloader_image.with_stem(
+                f'{args.bootloader_image.stem}-oppo-fastboot'
+            )
         elif args.cert_bypass is not None:
             output_path = args.bootloader_image.with_stem(
                 f'{args.bootloader_image.stem}-signed'
@@ -719,6 +840,14 @@ def main() -> int:
             output_path = args.bootloader_image.with_stem(
                 f'{args.bootloader_image.stem}{suffix}'
             )
+
+        if args.oppo_enable_fastboot:
+            input_resolved = args.bootloader_image.resolve()
+            output_resolved = output_path.resolve()
+            if input_resolved == output_resolved:
+                raise OppoFastbootError(
+                    'OPPO output path must not overwrite the input image'
+                )
 
         if config.backup and not config.dry_run:
             backup_path = create_backup(
@@ -738,6 +867,10 @@ def main() -> int:
                 return 0
 
             signed = patcher.apply_cert_bypass(mode)
+            if args.oppo_enable_fastboot and 'lk' not in signed:
+                raise OppoFastbootError(
+                    'Cert bypass did not rebuild the patched LK partition'
+                )
             if signed:
                 logger.info(
                     'Applied cert bypass (%s) to: %s',
@@ -749,7 +882,34 @@ def main() -> int:
                     'Cert bypass requested, but nothing needed re-signing'
                 )
 
-            patcher.image.save(output_path)
+            if args.oppo_enable_fastboot:
+                if oppo_original_container is None or oppo_location is None:
+                    raise OppoFastbootError(
+                        'Internal OPPO verification state is incomplete'
+                    )
+                output_parent = output_path.resolve().parent
+                with tempfile.NamedTemporaryFile(
+                    prefix=f'.{output_path.name}.',
+                    suffix='.tmp',
+                    dir=output_parent,
+                    delete=False,
+                ) as temp_file:
+                    temp_path = Path(temp_file.name)
+                try:
+                    patcher.image.save(temp_path)
+                    verify_oppo_fastboot_output(
+                        oppo_original_container,
+                        str(temp_path),
+                        oppo_location,
+                        mode,
+                    )
+                    temp_path.replace(output_path)
+                except Exception:
+                    temp_path.unlink(missing_ok=True)
+                    raise
+                logger.info('Verified OPPO output container and LK diff')
+            else:
+                patcher.image.save(output_path)
             logger.info('Re-signed image saved to %s', output_path)
             return 0
 
