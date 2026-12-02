@@ -16,6 +16,13 @@ from lkpatcher.exceptions import (
     PatchValidationError,
 )
 from lkpatcher.patcher import LkPatcher, PatchManager
+from lkpatcher.xiaomi import (
+    STOCK_XIAOMI_UNLOCK_MODULUS,
+    XiaomiKeyError,
+    load_rsa_modulus,
+    normalize_rsa_modulus,
+    replace_unique_modulus,
+)
 
 __version__: Final[str] = '4.3.0'
 __author__: Final[str] = 'Roger Ortiz <me@r0rt1z2.com>'
@@ -25,6 +32,7 @@ module_path: Final[Path] = Path(__file__).parent
 current_path: Final[Path] = Path.cwd()
 
 __all__ = [
+    'STOCK_XIAOMI_UNLOCK_MODULUS',
     'CertBypassMode',
     'ConfigurationError',
     'InvalidIOFile',
@@ -34,9 +42,13 @@ __all__ = [
     'PatchManager',
     'PatchValidationError',
     'PatcherConfig',
+    'XiaomiKeyError',
     '__author__',
     '__description__',
     '__version__',
     'current_path',
+    'load_rsa_modulus',
     'module_path',
+    'normalize_rsa_modulus',
+    'replace_unique_modulus',
 ]
