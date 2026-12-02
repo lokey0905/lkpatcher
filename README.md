@@ -38,6 +38,10 @@ python3 -m lkpatcher [-h] [options] bootloader_image
 -d, --dump-partition NAME   Dump partition with NAME to a file
 -i, --partition-info NAME   Display detailed information about partition NAME
 --analyze-policies          Analyze security policies in the LK partition
+--oppo-analyze-fastboot     Locate and report the OPPO fastboot gate without
+                            modifying the image
+--oppo-enable-fastboot      Patch the uniquely resolved OPPO fastboot verifier
+                            call site (requires --cert-bypass)
 --dry-run                   Perform a dry run without writing changes
 --export-config FILE        Export default configuration to FILE and exit
 ```
@@ -74,6 +78,23 @@ separate operation.
 Run the key replacement and cert bypass together on an unmodified stock LK.
 Reprocessing an already bypassed cert2 can be skipped because its original
 certificate structure is no longer available for parsing.
+
+#### OPPO Fastboot Gate:
+
+`--oppo-analyze-fastboot` performs a read-only semantic scan of the `lk`
+partition. `--oppo-enable-fastboot` follows the verifier success/failure
+strings to their enclosing Thumb or AArch64 function, requires exactly one
+direct caller, and patches that exact call site. If semantic resolution is
+ambiguous, the operation stops without producing an image. Pattern-only
+fallback is intentionally rejected because it cannot prove gate semantics.
+
+The enable operation must be run on an unmodified stock LK together with
+`--cert-bypass`. It rebuilds the container, reopens the saved output, verifies
+that only the selected LK instruction changed, checks that unrelated partition
+payloads and certificates remain unchanged, and confirms that the rebuilt LK
+contains the exact selected cert-bypass structure for the patched header and
+payload hashes. It cannot be combined with generic patch selection, Xiaomi
+key replacement, or partition mutation options.
 
 #### Partition Management:
 ```
@@ -139,6 +160,12 @@ python3 -m lkpatcher lk.img --replace-partition lk u-boot.bin --cert-bypass wrap
 
 # Replace the Xiaomi OEM unlock public key and rebuild cert2 in one operation
 python3 -m lkpatcher lk.img --xiaomi-unlock-key public.pem --cert-bypass override -o lk-xiaomi-key.img
+
+# Read-only analysis of the OPPO fastboot verifier
+python3 -m lkpatcher lk.img --oppo-analyze-fastboot
+
+# Enable OPPO fastboot and rebuild cert2 in one verified operation
+python3 -m lkpatcher lk.img --oppo-enable-fastboot --cert-bypass override -o lk-oppo-fastboot.img
 
 # Remove an existing partition
 python3 -m lkpatcher lk.img --remove-partition unwanted

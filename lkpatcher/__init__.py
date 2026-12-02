@@ -15,6 +15,14 @@ from lkpatcher.exceptions import (
     NoNeedlesFound,
     PatchValidationError,
 )
+from lkpatcher.oppo import (
+    OppoFastbootError,
+    OppoFastbootLocation,
+    locate_oppo_fastboot_gate,
+    patch_oppo_fastboot_gate,
+    verify_oppo_fastboot_output,
+    verify_oppo_fastboot_payload,
+)
 from lkpatcher.patcher import LkPatcher, PatchManager
 from lkpatcher.xiaomi import (
     STOCK_XIAOMI_UNLOCK_MODULUS,
@@ -39,6 +47,8 @@ __all__ = [
     'LkPatcher',
     'LkPatcherError',
     'NoNeedlesFound',
+    'OppoFastbootError',
+    'OppoFastbootLocation',
     'PatchManager',
     'PatchValidationError',
     'PatcherConfig',
@@ -48,7 +58,11 @@ __all__ = [
     '__version__',
     'current_path',
     'load_rsa_modulus',
+    'locate_oppo_fastboot_gate',
     'module_path',
     'normalize_rsa_modulus',
+    'patch_oppo_fastboot_gate',
     'replace_unique_modulus',
+    'verify_oppo_fastboot_output',
+    'verify_oppo_fastboot_payload',
 ]
